@@ -509,8 +509,8 @@ impl<'a> TestWorkloadBuilder<'a> {
     }
 
     pub fn identity(mut self, identity: identity::Identity) -> Self {
-        self.w.workload.service_account = identity.service_account().clone();
-        self.w.workload.namespace = identity.namespace().clone();
+        self.w.workload.service_account = identity.service_account().cloned().unwrap_or_default();
+        self.w.workload.namespace = identity.namespace().cloned().unwrap_or_default();
         self.w.workload.trust_domain = identity.trust_domain().clone();
         self
     }

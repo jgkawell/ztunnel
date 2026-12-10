@@ -789,8 +789,8 @@ struct WorkloadIdentity {
 impl From<&Identity> for WorkloadIdentity {
     fn from(value: &Identity) -> Self {
         WorkloadIdentity {
-            namespace: value.namespace().clone(),
-            service_account: value.service_account().clone(),
+            namespace: value.namespace().cloned().unwrap_or_default(),
+            service_account: value.service_account().cloned().unwrap_or_default(),
         }
     }
 }

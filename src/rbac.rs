@@ -93,7 +93,7 @@ impl Authorization {
         let ns = conn
             .src_identity
             .as_ref()
-            .map(|i| i.namespace().clone())
+            .and_then(|i| i.namespace().cloned())
             .unwrap_or_default();
         if self.rules.is_empty() {
             trace!(matches = false, "empty rules");
@@ -150,7 +150,10 @@ impl Authorization {
                         "namespaces",
                         &mg.namespaces,
                         &mg.not_namespaces,
-                        |p| p.matches(&ns),
+                        |p| match full_identity {
+                            Some(Identity::Other { id, .. }) => p.matches_envoy_namespace(id),
+                            _ => p.matches(&ns),
+                        },
                     );
 
                     if m {
@@ -279,6 +282,27 @@ impl StringMatch {
             StringMatch::Presence() => !check.is_empty(),
         }
     }
+
+    /// `namespaces` for an [`Identity::Other`] peer, matched like the regex istiod generates for
+    /// Envoy, `.*/ns/<v>/.*` (`srcNamespaceGenerator` in istio
+    /// `pilot/pkg/security/authz/model/generator.go`): the text between some `/ns/` and some
+    /// later `/` must match `v`. istiod sends `v`, `v*`, `*v` and `*` as `Exact`, `Prefix`, `Suffix`
+    /// and `Presence`, so `self.matches` on that text is the same test.
+    fn matches_envoy_namespace(&self, id: &str) -> bool {
+        find_all(id, "/ns/").any(|i| {
+            let rest = &id[i + "/ns/".len()..];
+            find_all(rest, "/").any(|j| match self {
+                // `.*` also matches an empty value.
+                StringMatch::Presence() => true,
+                _ => self.matches(&rest[..j]),
+            })
+        })
+    }
+}
+
+/// Start index of every occurrence of `pat` in `s`, including overlapping ones.
+fn find_all<'a>(s: &'a str, pat: &'a str) -> impl Iterator<Item = usize> + 'a {
+    (0..s.len()).filter(move |&i| s.as_bytes()[i..].starts_with(pat.as_bytes()))
 }
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
@@ -291,12 +315,35 @@ pub struct ServiceAccountMatch {
 impl ServiceAccountMatch {
     pub fn matches(&self, check: &Option<&Identity>) -> bool {
         match check {
+            Some(Identity::Other { id, .. }) => self.matches_envoy(id),
             Some(id) => {
-                id.namespace() == &self.namespace && id.service_account() == &self.service_account
+                id.namespace() == Some(&self.namespace)
+                    && id.service_account() == Some(&self.service_account)
             }
             // No identity at all, this does not match
             None => false,
         }
+    }
+
+    /// `serviceAccounts` for an [`Identity::Other`] peer, matched like istiod's Envoy regex
+    /// `spiffe://.+/ns/<ns>/(.+/|)sa/<sa>(/.+)?` (`serviceAccountRegex`, same file as
+    /// [`StringMatch::matches_envoy_namespace`]).
+    fn matches_envoy(&self, id: &str) -> bool {
+        let Some(id) = id.strip_prefix("spiffe://") else {
+            return false;
+        };
+        let ns = format!("/ns/{}/", self.namespace);
+        let sa = format!("sa/{}", self.service_account);
+        // `.+` before `/ns/<ns>/`.
+        find_all(id, &ns).filter(|&i| i > 0).any(|i| {
+            let rest = &id[i + ns.len()..];
+            find_all(rest, &sa).any(|k| {
+                let tail = &rest[k + sa.len()..];
+                // `(.+/|)` before `sa/<sa>`, and `(/.+)?` after it.
+                (k == 0 || (k > 1 && rest.as_bytes()[k - 1] == b'/'))
+                    && (tail.is_empty() || (tail.len() > 1 && tail.starts_with('/')))
+            })
+        })
     }
 }
 
@@ -525,6 +572,99 @@ mod tests {
         Connection {
             src_identity: Some("spiffe://td/t/1/ns/namespace/sa/account".parse().unwrap()),
             ..tls_conn()
+        }
+    }
+
+    /// For an `Identity::Other` peer, `namespaces` and `serviceAccounts` agree with istiod's Envoy
+    /// regexes (see `StringMatch::matches_envoy_namespace`).
+    #[test]
+    fn rbac_other_peer_matches_envoy() {
+        // (AuthorizationPolicy `namespaces` value, ztunnel WDS match, Envoy regex)
+        let namespaces = [
+            ("prod", StringMatch::Exact("prod".into()), r".*/ns/prod/.*"),
+            ("pro*", StringMatch::Prefix("pro".into()), r".*/ns/pro.*/.*"),
+            ("*rod", StringMatch::Suffix("rod".into()), r".*/ns/.*rod/.*"),
+            ("*", StringMatch::Presence(), r".*/ns/.*/.*"),
+        ];
+        // (AuthorizationPolicy `serviceAccounts` value, Envoy regex)
+        let service_accounts = [
+            ("prod/admin", r"spiffe://.+/ns/prod/(.+/|)sa/admin(/.+)?"),
+            ("prod/api", r"spiffe://.+/ns/prod/(.+/|)sa/api(/.+)?"),
+        ];
+        // (peer ID, Envoy result for `namespaces: [prod]`)
+        let ids = [
+            ("spiffe://td/x/ns/prod/sa/admin", true),
+            ("spiffe://td/actor/ns/prod", false),
+            ("spiffe://td/actor/ws1/bot", false),
+            ("spiffe://td/sa/admin/ns/prod/x/y", true),
+            ("spiffe://td/a/ns/prod/b/sa/api/c", true),
+            ("spiffe://td/ns/ns/prod/x", true),
+            ("spiffe://td/ns/prodx/y", false),
+            ("spiffe://td/q/ns/xprod/sa/api", false),
+        ];
+        let rule = |m: RbacMatch| allow_policy("envoy", vec![vec![vec![m]]]);
+        for (id, ns_prod) in ids {
+            let conn = Connection {
+                src_identity: Some(id.parse().unwrap()),
+                ..tls_conn()
+            };
+            assert!(matches!(conn.src_identity, Some(Identity::Other { .. })));
+            let envoy = |re: &str| {
+                regex::Regex::new(&format!("^(?:{re})$"))
+                    .unwrap()
+                    .is_match(id)
+            };
+            assert_eq!(envoy(namespaces[0].2), ns_prod, "{id}");
+            for (value, m, re) in &namespaces {
+                let (allow, deny) = (vec![m.clone()], vec![m.clone()]);
+                let got = rule(RbacMatch {
+                    namespaces: allow,
+                    ..Default::default()
+                });
+                assert_eq!(got.matches(&conn), envoy(re), "{id} namespaces {value}");
+                let got = rule(RbacMatch {
+                    not_namespaces: deny,
+                    ..Default::default()
+                });
+                assert_eq!(got.matches(&conn), !envoy(re), "{id} notNamespaces {value}");
+            }
+            for (value, re) in &service_accounts {
+                let (ns, sa) = value.split_once('/').unwrap();
+                let m = ServiceAccountMatch {
+                    namespace: ns.into(),
+                    service_account: sa.into(),
+                };
+                let (allow, deny) = (vec![m.clone()], vec![m]);
+                let got = rule(RbacMatch {
+                    service_accounts: allow,
+                    ..Default::default()
+                });
+                assert_eq!(
+                    got.matches(&conn),
+                    envoy(re),
+                    "{id} serviceAccounts {value}"
+                );
+                let got = rule(RbacMatch {
+                    not_service_accounts: deny,
+                    ..Default::default()
+                });
+                assert_eq!(
+                    got.matches(&conn),
+                    !envoy(re),
+                    "{id} notServiceAccounts {value}"
+                );
+            }
+            // `principals` match the full ID.
+            let full = vec![StringMatch::Exact(
+                id.trim_start_matches("spiffe://").into(),
+            )];
+            assert!(
+                rule(RbacMatch {
+                    principals: full,
+                    ..Default::default()
+                })
+                .matches(&conn)
+            );
         }
     }
 
